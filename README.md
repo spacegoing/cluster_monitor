@@ -4,9 +4,10 @@ Detects zombie subprocess accumulation, thread leaks, and file descriptor
 exhaustion across all training nodes. Runs as a separate Ray job alongside
 training — one lightweight actor per node, coordinated by a single driver.
 
-Built to catch the freeze bug where `code_gen` scoring spawns subprocesses
-that never get reaped, accumulating zombies and stuck `do_wait` threads until
-the node hangs.
+Built to catch the freeze bug where `nemogym_code` scoring spawns
+`multiprocessing.Process` subprocesses with a 555s join timeout vs 45s parent
+timeout, accumulating zombies and stuck `do_wait` threads until the node hangs.
+See `codegen_zombie_analysis/analysis.md` for the full root cause analysis.
 
 ## 1. Usage Guide
 
@@ -32,10 +33,10 @@ ray job submit --no-wait -- \
 ### Typical Workflow
 
 ```bash
-# 1. Start training jobs
+# 1. Start training jobs (4 FAPO combos, 16 nodes each, 64 total)
 ./lf.sh 30 31 60 61
 
-# 2. Start monitor (separate Ray job, runs indefinitely)
+# 2. Start monitor (separate Ray job, covers all 64 nodes)
 ray job submit --no-wait -- \
     python3 /root/myCodeLab/host/verl/plans/thread_safe_timeout/cluster_monitor/run.py \
     --interval 30
@@ -59,18 +60,16 @@ ray job stop <monitor_job_id>
 |----------|---------|-------------|
 | `--interval` | `30` | Seconds between health check rounds |
 | `--collect-timeout` | `20` | Seconds to wait for node responses per round |
-| `--log-dir` | `/root/myCodeLab/host/verl/logs/health_monitor` | Log output directory (shared PFS) |
+| `--log-dir` | `/root/myCodeLab/host/verl/logs/health_monitor` | Log directory (on shared PFS) |
 | `--one-shot` | off | Run one check round and exit |
 | `--thresholds` | (defaults) | JSON string to override alert thresholds |
 
 ### Threshold Overrides
 
-Default thresholds and how to customize them:
-
 ```bash
-# Defaults:
+# Show defaults (derived from training config, see section 2.3):
 #   max_zombies=10, max_threads_per_proc=200, max_do_wait_threads=10,
-#   max_forked_children=20, max_total_fds=50000
+#   max_forked_children=50, max_total_fds=50000
 
 # Tighten zombie detection:
 python3 .../run.py --thresholds '{"max_zombies": 5}'
@@ -89,7 +88,7 @@ python3 .../run.py --thresholds '{"max_zombies": 5, "max_do_wait_threads": 5}'
 **Alert detected** (per-node detail + pointer to full dump):
 ```
 [11:45:30] CLUSTER HEALTH | 64/64 nodes | 1 ALERT
-  [ALRT] gpu-node-07         6.193.120.66     | zombie=23  thr=312   max_thr=247 (pid=13517) do_wait=18  forked=35   fds=2104   | ZOMBIES=23; HIGH THREAD COUNT=247(pid=13517); 18 THREADS IN do_wait
+  [ALRT] gpu-node-07         6.193.120.66     | zombie=23  thr=312   max_thr=247 (pid=13517) do_wait=18  forked=35   fds=2104   procs=287  sys_thr=1420  | ZOMBIES=23; 18 THREADS IN do_wait
   -> Detail in /root/myCodeLab/host/verl/logs/health_monitor/node_gpu-node-07.log
 ```
 
@@ -113,13 +112,14 @@ All on shared PFS, readable from any pod:
 
 The central `cluster.log` mirrors stdout — same content you see via
 `ray job logs`. Per-node logs contain the detailed diagnostic dumps
-(process tree, thread detail, zombie list, FD counts, wchan summary)
-that only get generated when a node is unhealthy.
+(process classification, process tree, thread detail, zombie list, forked
+children, FD counts, wchan summary) that only get generated when a node
+is unhealthy.
 
 
 ## 2. Design Manual
 
-### Package Layout
+### 2.1 Package Layout
 
 ```
 cluster_monitor/
@@ -131,7 +131,96 @@ cluster_monitor/
   cluster_monitor.py    ClusterHealthMonitor coordinator class
 ```
 
-### Dependency Graph
+### 2.2 Domain Awareness
+
+The monitor tracks all 9 scoring domains from the NemoGym reward blend.
+Only `nemogym_code` spawns subprocesses — it is the sole source of the
+zombie accumulation bug. Other domains run as pure-python computation
+inside threads and cannot leak child processes or FDs.
+
+| Domain | Avg Elapsed | Timeout Rate | Spawns Subprocess? | Hang Risk |
+|--------|------------|-------------|-------------------|-----------|
+| **nemogym_code** | **1.2s** | **0.9%** | **YES** (mp.Process + Manager) | **CRITICAL** |
+| **unscrambling** | **4.0s** | **26.5%** | No | MEDIUM (thread leak) |
+| nemogym_workplace | 0.00006s | 0% | No | LOW |
+| nemogym_math | 0.007s | 0% | No | LOW |
+| nemogym_structured | 0.005s | 0% | No | NONE |
+| nemogym_mcqa | 0.004s | 0% | No | NONE |
+| nemogym_if | 0.011s | 0% | No | NONE |
+| typos | 0.007s | 0% | No | NONE |
+| connections | 0.068s | 0% | No | NONE |
+
+**What each domain creates per call** (inside RewardLoopWorker process):
+
+- `nemogym_code`: 1 TPE thread + 1 daemon thread + 1 Manager server process
+  + 1 code execution subprocess + 2 FDs (Manager socket pair)
+- `unscrambling`: 1 TPE thread + 1 daemon thread (no subprocess)
+- All others: 1 TPE thread + 1 daemon thread (daemon exits almost immediately)
+
+The monitor detects accumulation via:
+- `zombie_count` — unreaped code_gen subprocesses
+- `forked_children_count` — live Manager servers + code execution subprocesses
+- `do_wait_count` — threads stuck in `p.join()` (specific to nemogym_code)
+- `max_threads_count` — abandoned daemon threads (nemogym_code + unscrambling)
+
+Process classification (`classify_process()`) tags each process as one of:
+`raylet`, `gcs`, `vllm`, `reward_worker`, `agent_worker`, `verl_trainer`,
+`python_other`, `non_python`. This appears in the detailed dump to help
+identify which component is leaking.
+
+### 2.3 Threshold Derivation from Training Config
+
+Thresholds are derived from `run_fapo_combo.sh` and `lf.sh`:
+
+```
+Config values:
+  NNODES=16 per job                    (run_fapo_combo.sh:72)
+  4 jobs from lf.sh                    (lf.sh:30)  -> 64 total nodes
+  n_resp_per_prompt=16                 (run_fapo_combo.sh:67)
+  train_prompt_bsz=128                 (run_fapo_combo.sh:66)
+  reward_model.reward_manager=dapo     (run_fapo_combo.sh:347)
+  max_concurrency=1000                 (reward_loop.py:111)
+  ThreadPoolExecutor: min(32, cpu+4)   -> ~32-36 threads per RewardLoopWorker
+
+Per step:
+  128 prompts x 16 responses = 2048 scoring calls total
+  16 nodes/job -> 128 calls/node/step
+  TPE caps at ~32 concurrent calls
+```
+
+| Threshold | Default | Derivation |
+|-----------|---------|------------|
+| `max_zombies` | `10` | With timeout fix, zombies should be ~0. Fix sets `join_timeout = min(555, parent_timeout - 15)` = 30s, so cleanup always runs before Layer 1 abandons the thread. >10 zombies means the fix is broken or not deployed. |
+| `max_threads_per_proc` | `200` | Normal RewardLoopWorker peak: ~100 threads (1 main + 32 TPE + 32 daemon + asyncio + overhead). 200 means ~100 accumulated abandoned daemon threads from timed-out scoring calls. |
+| `max_do_wait_threads` | `10` | `do_wait` = thread blocked in `waitpid()` via `p.join()`. With fix, `p.join(timeout=30)` returns within 30s. >10 threads in `do_wait` means many code_gen calls are hitting the join timeout simultaneously. |
+| `max_forked_children` | `50` | Normal peak with 32 TPE threads all on nemogym_code: ~64 (32 Manager servers + 32 subprocesses). Set to 50 for early warning before hitting the full 64 peak. In practice, blend ratio means ~5-10 concurrent code_gen calls, so normal is ~10-20. |
+| `max_total_fds` | `50000` | System-wide FD count across all processes on the node. Per Manager: 2 FDs (socket pair). Per code_gen subprocess: ~5 FDs (stdin/stdout/stderr + inherited). Normal: ~500 FDs per RewardLoopWorker. 50K means catastrophic FD leak. |
+
+### 2.4 Architecture: Driver + Per-Node Actors
+
+```
+Driver process (ClusterHealthMonitor)          <- runs wherever Ray schedules it
+  |
+  |  ray.nodes() -> discover all 64 alive nodes
+  |  Deploy one NodeHealthMonitor actor per node
+  |
+  |  Every <interval> seconds:
+  |    actor.health_check.remote() for all actors
+  |    ray.wait(futures, timeout=<collect_timeout>)
+  |    Print summary to stdout + cluster.log
+  |    Re-discover nodes (pick up new, drop dead)
+  |
+  ├── NodeHealthMonitor @ pod-1   (Ray actor, num_cpus=0.1, pinned)
+  ├── NodeHealthMonitor @ pod-2
+  ├── ...
+  └── NodeHealthMonitor @ pod-64
+```
+
+The monitor is job-agnostic. It uses `ray.nodes()` to discover ALL alive nodes
+in the Ray cluster. If you run 4 training jobs on 64 nodes, the monitor covers
+all 64 automatically — no per-job configuration needed.
+
+### 2.5 Dependency Graph
 
 ```
 run.py
@@ -154,7 +243,7 @@ health_report.py
   (no internal dependencies)
 ```
 
-### How `run.py` Works Without `-m`
+### 2.6 How `run.py` Works Without `-m`
 
 `run.py` manipulates `sys.path` at the top:
 
@@ -167,31 +256,7 @@ Python path. After that, `from cluster_monitor.cluster_monitor import ...`
 resolves as an absolute import. No `__init__.py` needed in parent directories,
 no `pip install`, no `-m` flag.
 
-### Architecture: Driver + Per-Node Actors
-
-```
-Driver process (ClusterHealthMonitor)          ← runs wherever Ray schedules it
-  │
-  │  ray.nodes() → discover all 64 alive nodes
-  │  Deploy one NodeHealthMonitor actor per node
-  │
-  │  Every <interval> seconds:
-  │    actor.health_check.remote() for all actors
-  │    ray.wait(futures, timeout=<collect_timeout>)
-  │    Print summary to stdout + cluster.log
-  │    Re-discover nodes (pick up new, drop dead)
-  │
-  ├── NodeHealthMonitor @ pod-1   (Ray actor, num_cpus=0.1, pinned)
-  ├── NodeHealthMonitor @ pod-2
-  ├── ...
-  └── NodeHealthMonitor @ pod-64
-```
-
-The monitor is job-agnostic. It uses `ray.nodes()` to discover ALL alive nodes
-in the Ray cluster. If you run 4 training jobs on 64 nodes, the monitor covers
-all 64 automatically — no per-job configuration needed.
-
-### Actor Deployment Details
+### 2.7 Actor Deployment Details
 
 Each `NodeHealthMonitor` actor is created with:
 
@@ -205,20 +270,22 @@ Each `NodeHealthMonitor` actor is created with:
   of creating duplicates.
 - **`name=f"health_{nid[:12]}"`** — deterministic naming for reattachment.
 
-### Data Flow Per Health Check Round
+### 2.8 Data Flow Per Health Check Round
 
 ```
 1. Driver calls actor.health_check.remote() on all N actors (parallel)
 2. ray.wait(futures, timeout=collect_timeout) — collects results
 3. For each responding actor:
    a. Actor runs collect_node_health():
-      - count_zombies()              → psutil.process_iter, check status=="zombie"
-      - count_forked_python_children() → python-parented-by-python processes
-      - get_python_thread_stats()    → total threads, max-thread process
-      - count_do_wait_threads()      → /proc/[pid]/task/[tid]/wchan == "do_wait"
-      - count_total_fds()            → len(/proc/[pid]/fd) across all python procs
-   b. Evaluate against AlertThresholds → set is_healthy, populate alerts[]
-   c. If unhealthy: generate_detailed_report() → full diagnostic dump
+      SYSTEM-WIDE (all process types):
+      - get_system_stats()             -> total procs, threads, FDs, by_class
+      - count_zombies()                -> ALL zombie processes (any type)
+      PYTHON-SPECIFIC (zombie bug vector):
+      - count_forked_python_children() -> Manager servers + code_gen subprocesses
+      - get_python_thread_stats()      -> total threads, max-thread process
+      - count_do_wait_threads()        -> ALL threads in do_wait (any process)
+   b. Evaluate against AlertThresholds -> set is_healthy, populate alerts[]
+   c. If unhealthy: generate_detailed_report() -> 7-section diagnostic dump
    d. Log to per-node file (node_{hostname}.log)
    e. Return HealthReport as dict (dataclasses.asdict for Ray serialization)
 4. Driver classifies responses: healthy / alert / unresponsive
@@ -226,39 +293,57 @@ Each `NodeHealthMonitor` actor is created with:
 6. For alert nodes: log pointer to per-node detail file
 ```
 
-### What Each Metric Catches
+### 2.9 What Each Metric Catches
 
-| Metric | Threshold | Symptom |
-|--------|-----------|---------|
-| `zombie_count` | `max_zombies=10` | Unreaped `code_gen` subprocesses (killed but parent didn't `wait()`) |
-| `max_threads_count` | `max_threads_per_proc=200` | Abandoned daemon threads from `_run_score_with_timeout` accumulating |
-| `do_wait_count` | `max_do_wait_threads=10` | Threads stuck in `p.join()` waiting for subprocess that won't exit |
-| `forked_children_count` | `max_forked_children=20` | `multiprocessing.Manager` servers or `code_gen` child processes still alive |
-| `total_fd_count` | `max_total_fds=50000` | FD exhaustion from leaked pipes/sockets (Manager IPC, subprocess stdin/stdout) |
+| Metric | Scope | Threshold | What It Detects |
+|--------|-------|-----------|-----------------|
+| `zombie_count` | all procs | `max_zombies=10` | Unreaped subprocesses (code_gen killed but parent didn't `wait()`) |
+| `max_threads_count` | python | `max_threads_per_proc=200` | Abandoned daemon threads from `_run_score_with_timeout` (nemogym_code + unscrambling) |
+| `do_wait_count` | all procs | `max_do_wait_threads=10` | Threads stuck in `p.join()` waiting for subprocess (nemogym_code only) |
+| `forked_children_count` | py->py | `max_forked_children=50` | Live Manager servers + code execution subprocesses (nemogym_code only) |
+| `total_fd_count` | all procs | `max_total_fds=50000` | FD exhaustion from leaked pipes/sockets (Manager IPC, subprocess stdio) |
+| `total_procs` | all procs | (info) | System-wide process count — trend indicator |
+| `total_threads` | all procs | (info) | System-wide thread count — trend indicator |
+| `total_python_procs` | python | (info) | Python process count — should be stable across steps |
 
-### Detailed Report Sections
+### 2.10 Detailed Report Sections
 
-When a node is unhealthy, `generate_detailed_report()` produces the same
-diagnostic dump as `diagnose_hang.py` (6 sections):
+When a node is unhealthy, `generate_detailed_report()` produces a 7-section
+diagnostic dump:
 
-1. **Process tree** — htop-style tree rooted at ray/verl processes.
+1. **System summary** — system-wide process/thread/FD totals, classification
+   by role (raylet, gcs, vllm, reward_worker, agent_worker, verl_trainer,
+   python_other, non_python), python breakdown, FD limits.
+2. **Process tree** — htop-style tree rooted at ray/verl processes.
    Shows PID, thread count, RSS, FD count, zombie flags.
-2. **Per-thread detail** — every thread for python processes with >20 threads.
-   Includes TID, thread name, state, wchan, age, CPU time. Marks stuck threads
-   (`do_wait` > 2min, `futex`/`poll` > 5min with 0 CPU).
-3. **Zombies** — all zombie processes with PID, PPID, age, parent cmdline.
-4. **Forked children** — python-parented-by-python processes (Manager servers,
-   `code_gen` subprocesses).
-5. **FD counts** — per-process FD counts sorted descending, system-wide limits.
-6. **Wchan summary** — kernel wait channel histogram across all python threads,
-   annotated (do_wait = p.join, futex = lock, ep_poll = asyncio, etc).
+3. **Per-thread detail** — every thread for **any** process with >20 threads
+   (not just python). Includes TID, thread name, state, wchan, age, CPU time,
+   process class tag. Marks stuck threads (`do_wait` > 2min, `futex`/`poll`
+   > 5min with 0 CPU).
+4. **Zombies** — all zombie processes (any type) with PID, PPID, age, parent
+   cmdline.
+5. **Forked children** — python-parented-by-python processes (Manager servers,
+   code_gen subprocesses from nemogym_code scoring).
+6. **FD counts** — top 20 FD consumers across **all** process types (not just
+   python), with python/non-python tag. System-wide FD limits.
+7. **Wchan summary** — kernel wait channel histogram for all processes AND
+   python-only breakdown, annotated (do_wait = p.join, futex = lock,
+   ep_poll = asyncio, etc).
 
-### Relation to `diagnose_hang.py`
+### 2.11 Relation to `diagnose_hang.py`
 
 `health_metrics.py` is a refactored extraction of `diagnose_hang.py`. The key
-difference: `diagnose_hang.py` prints to stdout and is meant for manual
-one-shot use on a single node. `health_metrics.py` returns data structures
-and strings, designed for programmatic use inside Ray actors.
+differences:
+
+| Aspect | `diagnose_hang.py` | `health_metrics.py` |
+|--------|--------------------|---------------------|
+| Output | Prints to stdout | Returns data structures/strings |
+| Scope | Python processes only | All processes system-wide |
+| Process tagging | None | `classify_process()` by role |
+| FD scan | Python only | All processes |
+| Thread scan | Python with >20 threads | Any process with >20 threads |
+| Wchan | Python only | All + python breakdown |
+| Usage | Manual one-shot | Programmatic inside Ray actors |
 
 Shared helpers copied verbatim:
 
@@ -271,7 +356,7 @@ Shared helpers copied verbatim:
 | `is_python(proc)` | Check if process is python |
 | `get_cmdline_str(proc, maxlen)` | Get truncated command line |
 
-### Node Discovery and Lifecycle
+### 2.12 Node Discovery and Lifecycle
 
 The driver's `deploy_monitors()` method runs every loop iteration:
 
@@ -288,15 +373,15 @@ This means the monitor automatically adapts to:
 - Nodes leaving the cluster (pods evicted, preempted)
 - Monitor restarts (reattaches to detached actors)
 
-### Resource Footprint
+### 2.13 Resource Footprint
 
 - 64 actors x 0.1 CPU = 6.4 CPUs total (negligible vs training workload)
-- Each health check: ~50ms (psutil scans + /proc reads)
+- Each health check: ~100ms (psutil scans + /proc reads across all processes)
 - No GPU memory impact — actors are CPU-only
-- Log writes: ~1KB per healthy check, ~10KB per unhealthy detailed dump
-- Network: one dict (~500 bytes) per node per round via Ray object store
+- Log writes: ~1KB per healthy check, ~15KB per unhealthy detailed dump
+- Network: one dict (~600 bytes) per node per round via Ray object store
 
-### Error Handling
+### 2.14 Error Handling
 
 - **Actor creation failure**: logged, node skipped, retried next round
 - **Actor health_check exception**: caught by driver, logged as error, node
@@ -308,7 +393,7 @@ This means the monitor automatically adapts to:
   `try/except (NoSuchProcess, AccessDenied)` — processes can die between
   enumeration and inspection
 
-### Stopping the Monitor
+### 2.15 Stopping the Monitor
 
 ```bash
 # Via Ray job management:
